@@ -1,0 +1,283 @@
+rules_version = '2';
+
+// Who may read and write what.
+//
+//  - The admin is whoever created meta/admin first. That document can never be changed afterwards.
+//  - An employee is a phone (an anonymous sign-in) tied to one employees/{id} document.
+//    A phone can only apply; only the admin can approve, set salary, or edit anything else.
+//    That document holds the employee's bank details, so only that phone and the admin can read it.
+//    Once approved, the phone may change one thing about its own record: its UPI address.
+//    The admin may also add staff who have no phone (deviceUid ''); nobody can sign in as them.
+//  - An approved employee can write only today's attendance record for themself, and the
+//    IN/OUT times must be the server's clock, not the phone's.
+//  - Cha..Cafe runs four canteens with the same rules. An employee says which one they work in
+//    (site 1 to 4) and the day's record says where IN was punched.
+//  - leaves/{id} is one staff member's request for days off. Their phone writes it and may take
+//    it back while it is unanswered; the admin's yes or no is written only by the admin.
+//  - earlyouts/{employee}_{date} is "mujhe aaj jaldi jaana hai": the staff member's reason, and the
+//    admin's yes or no. Without a yes, the app does not let them punch out before duty is over.
+//  - selfies/{employee}_{date}_in|out is the photo taken with a punch, written by that phone only.
+//  - tasks/{id} is work the admin gives one staff member; their phone can only tick it off.
+//  - payroll/{employee}_{month} holds advances and the "salary paid" note. Only the admin writes
+//    it; an employee can read their own.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return signedIn()
+        && exists(/databases/$(database)/documents/meta/admin)
+        && get(/databases/$(database)/documents/meta/admin).data.uid == request.auth.uid;
+    }
+
+    function ownsApproved(empId) {
+      return signedIn()
+        && exists(/databases/$(database)/documents/employees/$(empId))
+        && get(/databases/$(database)/documents/employees/$(empId)).data.deviceUid == request.auth.uid
+        && get(/databases/$(database)/documents/employees/$(empId)).data.status == 'approved';
+    }
+
+    function pad2(n) {
+      return n < 10 ? '0' + string(n) : string(n);
+    }
+
+    // Today's date in India (UTC+5:30) as 'YYYY-MM-DD', from the server's clock.
+    function istToday() {
+      let t = request.time + duration.value(330, 'm');
+      return string(t.year()) + '-' + pad2(t.month()) + '-' + pad2(t.day());
+    }
+
+    match /meta/admin {
+      allow read: if signedIn();
+      allow create: if signedIn()
+        && 'email' in request.auth.token
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.keys().hasOnly(['uid', 'email', 'createdAt']);
+      allow update, delete: if false;
+    }
+
+    match /meta/settings {
+      allow read: if signedIn();
+      allow write: if isAdmin();
+    }
+
+    // Where "Rahul aaya" style notifications are sent. Staff phones need to read it to send them.
+    match /meta/push {
+      allow read: if signedIn();
+      allow write: if isAdmin();
+    }
+
+    match /employees/{empId} {
+      function validApplication(d) {
+        return d.keys().hasOnly(['name', 'phone', 'job', 'salary', 'joinDate', 'bankName', 'accountNumber', 'ifsc',
+                                 'upiId', 'upiName', 'status', 'deviceUid', 'deviceName', 'createdAt', 'site'])
+          && d.get('site', 1) in [1, 2, 3, 4]
+          && d.deviceUid == request.auth.uid
+          && d.status == 'pending'
+          && d.name is string && d.name.size() > 0 && d.name.size() <= 60
+          && d.phone is string && d.phone.size() <= 20
+          && d.job is string && d.job.size() <= 40
+          && d.salary is number && d.salary >= 0 && d.salary <= 1000000
+          && d.joinDate is string && d.joinDate.size() == 10
+          && d.bankName is string && d.bankName.size() <= 60
+          && d.accountNumber is string && d.accountNumber.size() <= 20
+          && d.ifsc is string && d.ifsc.size() <= 11
+          && d.get('upiId', '') is string && d.get('upiId', '').size() <= 80
+          && d.get('upiName', '') is string && d.get('upiName', '').size() <= 60
+          && d.deviceName is string && d.deviceName.size() <= 80;
+      }
+
+      // The one change an approved employee's own phone may make: its UPI address.
+      function onlyUpiChanged() {
+        return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['upiId', 'upiName', 'upiUpdatedAt'])
+          && request.resource.data.upiId is string && request.resource.data.upiId.size() <= 80
+          && request.resource.data.upiName is string && request.resource.data.upiName.size() <= 60
+          && request.resource.data.upiUpdatedAt == request.time;
+      }
+
+      allow get: if isAdmin()
+        || (signedIn() && resource != null && resource.data.deviceUid == request.auth.uid);
+      allow list: if isAdmin()
+        || (signedIn() && resource.data.deviceUid == request.auth.uid);
+
+      allow create: if isAdmin() || (signedIn() && validApplication(request.resource.data));
+
+      // A phone may correct or re-send its own application while it is not approved,
+      // and change its UPI address once it is.
+      allow update: if isAdmin()
+        || (signedIn()
+            && resource.data.deviceUid == request.auth.uid
+            && ((resource.data.status in ['pending', 'rejected'] && validApplication(request.resource.data))
+                || (resource.data.status == 'approved' && onlyUpiChanged())));
+
+      allow delete: if isAdmin();
+    }
+
+    match /attendance/{attId} {
+      function empIdOf() {
+        return attId.split('_')[0];
+      }
+
+      function unchanged(field) {
+        return request.resource.data.get(field, null) == resource.data.get(field, null);
+      }
+
+      allow get: if isAdmin() || ownsApproved(empIdOf());
+      allow list: if isAdmin();
+
+      // Punch IN: creates today's record.
+      allow create: if isAdmin()
+        || (ownsApproved(empIdOf())
+            && request.resource.data.empId == empIdOf()
+            && request.resource.data.date == istToday()
+            && attId == request.resource.data.empId + '_' + request.resource.data.date
+            && request.resource.data.inAt == request.time
+            && request.resource.data.outAt == null
+            && request.resource.data.adminStatus == null);
+
+      // Punch OUT, and the phone's zone reports while on duty.
+      allow update: if isAdmin()
+        || (ownsApproved(empIdOf())
+            && resource.data.date == istToday()
+            && request.resource.data.diff(resource.data).affectedKeys()
+                 .hasOnly(['inAt', 'inDist', 'site', 'outAt', 'outDist', 'outs', 'outsideNow', 'lastSeenAt', 'gapMin', 'mock',
+                            'lastLat', 'lastLng'])
+            && (unchanged('lastLat') || request.resource.data.lastLat is number)
+            && (unchanged('lastLng') || request.resource.data.lastLng is number)
+            && (unchanged('site') || request.resource.data.site in [1, 2, 3, 4])
+            && (unchanged('inAt')
+                || (resource.data.get('inAt', null) == null && request.resource.data.inAt == request.time))
+            && (unchanged('outAt')
+                || (resource.data.get('outAt', null) == null
+                    && request.resource.data.inAt != null
+                    && request.resource.data.outAt == request.time))
+            && request.resource.data.outs is list
+            && request.resource.data.outs.size() <= 60);
+
+      allow delete: if isAdmin();
+    }
+
+    // A staff member's own request for days off. The phone may file one for itself and take it
+    // back while it is unanswered; only the admin may say yes or no.
+    match /leaves/{leaveId} {
+      function validLeave(d) {
+        return d.keys().hasOnly(['empId', 'name', 'site', 'deviceUid', 'from', 'to', 'reason',
+                                 'status', 'paid', 'createdAt', 'decidedAt'])
+          && d.deviceUid == request.auth.uid
+          && ownsApproved(d.empId)
+          && d.status == 'pending'
+          && d.paid == false
+          && d.decidedAt == null
+          && d.createdAt == request.time
+          && d.name is string && d.name.size() > 0 && d.name.size() <= 60
+          && (d.site == null || d.site in [1, 2, 3, 4])
+          && d.from is string && d.from.matches('^\\d{4}-\\d{2}-\\d{2}$')
+          && d.to is string && d.to.matches('^\\d{4}-\\d{2}-\\d{2}$')
+          && d.to >= d.from
+          && d.reason is string && d.reason.size() <= 200;
+      }
+
+      allow get: if isAdmin() || (signedIn() && resource.data.deviceUid == request.auth.uid);
+      allow list: if isAdmin() || (signedIn() && resource.data.deviceUid == request.auth.uid);
+
+      allow create: if signedIn() && validLeave(request.resource.data);
+
+      allow update: if isAdmin()
+        || (signedIn()
+            && resource.data.deviceUid == request.auth.uid
+            && resource.data.status == 'pending'
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'decidedAt'])
+            && request.resource.data.status == 'cancelled'
+            && request.resource.data.decidedAt == request.time);
+
+      allow delete: if isAdmin();
+    }
+
+    // "Mujhe aaj jaldi jaana hai." One per person per day: the id is {employee}_{date}. The staff
+    // member writes the reason, may take it back, and may ask again after a no. Only the admin answers.
+    match /earlyouts/{earlyId} {
+      function validEarly(d) {
+        return d.keys().hasOnly(['empId', 'name', 'site', 'deviceUid', 'date', 'reason',
+                                 'status', 'createdAt', 'decidedAt'])
+          && d.deviceUid == request.auth.uid
+          && ownsApproved(d.empId)
+          && d.date == istToday()
+          && earlyId == d.empId + '_' + d.date
+          && d.status == 'pending'
+          && d.decidedAt == null
+          && d.createdAt == request.time
+          && d.name is string && d.name.size() > 0 && d.name.size() <= 60
+          && (d.site == null || d.site in [1, 2, 3, 4])
+          && d.reason is string && d.reason.size() > 0 && d.reason.size() <= 200;
+      }
+
+      allow get: if isAdmin() || (signedIn() && resource.data.deviceUid == request.auth.uid);
+      allow list: if isAdmin() || (signedIn() && resource.data.deviceUid == request.auth.uid);
+
+      allow create: if signedIn() && validEarly(request.resource.data);
+
+      allow update: if isAdmin()
+        || (signedIn()
+            && resource.data.deviceUid == request.auth.uid
+            && resource.data.date == istToday()
+            && ((resource.data.status == 'pending'
+                 && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'decidedAt'])
+                 && request.resource.data.status == 'cancelled'
+                 && request.resource.data.decidedAt == request.time)
+                || (resource.data.status in ['rejected', 'cancelled']
+                    && request.resource.data.diff(resource.data).affectedKeys()
+                         .hasOnly(['reason', 'status', 'createdAt', 'decidedAt'])
+                    && request.resource.data.status == 'pending'
+                    && request.resource.data.decidedAt == null
+                    && request.resource.data.createdAt == request.time
+                    && request.resource.data.reason is string
+                    && request.resource.data.reason.size() > 0
+                    && request.resource.data.reason.size() <= 200)));
+
+      allow delete: if isAdmin();
+    }
+
+    // The selfie taken with a punch: {employee}_{date}_in or _out. Only that employee's own phone may
+    // write it, only for today, and it is kept small. Only the admin and that phone may look at it.
+    match /selfies/{selfieId} {
+      function validSelfie(d) {
+        return d.keys().hasOnly(['empId', 'deviceUid', 'date', 'kind', 'img', 'at'])
+          && ownsApproved(d.empId)
+          && d.deviceUid == request.auth.uid
+          && d.date == istToday()
+          && d.kind in ['in', 'out']
+          && selfieId == d.empId + '_' + d.date + '_' + d.kind
+          && d.img is string && d.img.size() > 0 && d.img.size() <= 150000
+          && d.at == request.time;
+      }
+
+      allow get: if isAdmin() || ownsApproved(selfieId.split('_')[0]);
+      allow list: if isAdmin();
+      allow create, update: if signedIn() && validSelfie(request.resource.data);
+      allow delete: if isAdmin();
+    }
+
+    // A piece of work the admin gives one staff member. Only the admin writes it; that person's
+    // phone may read it and tick it off, nothing else.
+    match /tasks/{taskId} {
+      allow get, list: if isAdmin() || (signedIn() && resource.data.deviceUid == request.auth.uid);
+      allow create, delete: if isAdmin();
+      allow update: if isAdmin()
+        || (signedIn()
+            && resource.data.deviceUid == request.auth.uid
+            && resource.data.status == 'open'
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'doneAt'])
+            && request.resource.data.status == 'done'
+            && request.resource.data.doneAt == request.time);
+    }
+
+    match /payroll/{payId} {
+      allow get: if isAdmin() || ownsApproved(payId.split('_')[0]);
+      allow list, write: if isAdmin();
+    }
+  }
+}

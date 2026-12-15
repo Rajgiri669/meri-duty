@@ -1,0 +1,36 @@
+{
+  "_note": "Made-up values for trying the app against the local emulators only. They exist nowhere else.",
+  "admin": {
+    "email": "admin@cafeteria.test",
+    "password": "local-test-4821"
+  },
+  "staff": {
+    "email": "staff@cafeteria.test",
+    "password": "local-test-7390"
+  },
+  "zone": {
+    "lat": 28.6139,
+    "lng": 77.209,
+    "accuracy": 10
+  },
+  "employees": [
+    {
+      "name": "Rahul Kumar",
+      "phone": "9000000001",
+      "job": "Cook",
+      "salary": 12000,
+      "bankName": "Test Bank",
+      "accountNumber": "000011112222",
+      "ifsc": "TEST0000001"
+    },
+    {
+      "name": "Sonu Singh",
+      "phone": "9000000002",
+      "job": "Helper",
+      "salary": 9000,
+      "bankName": "",
+      "accountNumber": "",
+      "ifsc": ""
+    }
+  ]
+}
